@@ -12,5 +12,5 @@ export function buildSourceLink(params: {
   if (params.sourceUrl?.trim()) {
     return params.sourceUrl.trim()
   }
-  return `/${params.orgSlug}/sources/${encodeURIComponent(params.sourceType)}/${encodeURIComponent(params.sourceId)}`
+  return `/PLANTED/${params.orgSlug}/sources/${encodeURIComponent(params.sourceType)}/${encodeURIComponent(params.sourceId)}`
 }
