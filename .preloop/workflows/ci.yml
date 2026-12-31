@@ -20,6 +20,7 @@ env:
 
 jobs:
   lint:
+    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || inputs.smoke_job == '' || inputs.smoke_job == 'lint') }}
     timeout-minutes: 30
     name: Lint and format
     # The lint checks, the policy scripts and the tests of the CI scripts:
@@ -80,6 +81,7 @@ jobs:
           if-no-files-found: ignore
 
   typecheck:
+    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || inputs.smoke_job == '' || inputs.smoke_job == 'typecheck') }}
     timeout-minutes: 30
     name: Typecheck
     # In gate mode it runs only when the plan selects a typecheck check
@@ -129,6 +131,7 @@ jobs:
 
   # outside-manifest: it builds the chat sandbox image, a prerequisite of the backend lanes, from the layer cache of main
   test-shards:
+    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || inputs.smoke_job == '' || inputs.smoke_job == 'test-shards') }}
     # In a full run, the runner's own limit (scripts/ci/test-suite.mjs) is 20
     # min for backend and contracts. The job limit adds 10 min for setup, so
     # the named runner timeout fires before the job is cancelled. The slowest
@@ -308,6 +311,7 @@ jobs:
           if-no-files-found: error
 
   packages:
+    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || inputs.smoke_job == '' || inputs.smoke_job == 'packages') }}
     timeout-minutes: 20
     name: Runnable packages and examples
     # The nightly run (schedule) builds every package: it is the safety net
@@ -351,6 +355,7 @@ jobs:
           if-no-files-found: ignore
 
   cargo:
+    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || inputs.smoke_job == '' || inputs.smoke_job == 'cargo') }}
     timeout-minutes: 30
     name: Rust packages
     # The nightly run (schedule) runs every cargo check: it is the safety net
