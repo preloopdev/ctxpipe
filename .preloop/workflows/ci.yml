@@ -1,0 +1,418 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # Node on the arm64 runner stops at a 2 GB heap, so the Storybook build
+  # jobs run out of memory without this.
+  NODE_OPTIONS: --max-old-space-size=6144
+
+jobs:
+  lint:
+    timeout-minutes: 30
+    name: Lint and format
+    # The lint checks, the policy scripts and the tests of the CI scripts:
+    # each one is a check of the manifest (scripts/checks/README.md,
+    # Families). In gate mode the job runs only when the plan selects one of
+    # them, and runs only those. A push to main runs no check (ADR-062): each
+    # night, the job Project check times runs every cacheable one.
+    runs-on: preloop-ubuntu-24.04-4vcpu-16gb
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - run: corepack enable
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      # The trace tests start a Bun child process.
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
+      # The output of each check is in .ci-results/checks (the last step
+      # prints it).
+      - name: Every lint and policy check
+        if: ${{ !cancelled() }}
+        # The policy check release-assets-age reads GitHub releases. GH_TOKEN,
+        # not GITHUB_TOKEN: a lane key holds the presence of GITHUB_TOKEN.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -o pipefail
+          mkdir -p .ci-results/lint
+          pnpm --reporter=silent checks:list |
+            jq -r '.checks[] | select(.family == "lint" or .family == "policy") | .id' > "$RUNNER_TEMP/lint.txt"
+          # Three runners at the same time: each check runs in series in its
+          # runner, and the CI script tests ran three at a time before.
+          split -n r/3 "$RUNNER_TEMP/lint.txt" "$RUNNER_TEMP/lint-part-"
+          for part in "$RUNNER_TEMP"/lint-part-*; do
+            node scripts/checks/run.mjs "$part" > "$part.ndjson" &
+          done
+          code=0
+          for runner in $(jobs -p); do wait "$runner" || code=1; done
+          cat "$RUNNER_TEMP"/lint-part-*.ndjson | tee .ci-results/lint/records.ndjson
+          exit "$code"
+      # The plan job gives the check ids of this job in plan.json, by the
+      # artifact id of its upload (scripts/checks/README.md, Merge gate).
+      - name: Lint and policy output
+        if: always()
+        run: cat .ci-results/checks/*.log || true
+      - name: Preserve the lint and policy results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-results-lint
+          path: .ci-results/
+          include-hidden-files: true
+          if-no-files-found: ignore
+
+  typecheck:
+    timeout-minutes: 30
+    name: Typecheck
+    # In gate mode it runs only when the plan selects a typecheck check
+    # (scripts/checks/README.md, Merge gate). A push to main runs no check
+    # (ADR-062): each night, the job Project check times runs every typecheck.
+    runs-on: preloop-ubuntu-24.04-4vcpu-16gb
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - run: corepack enable
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      # `bun check` is the checker (scripts/ci/typecheck.mjs). The pinned Bun
+      # version is the TypeScript 7 version that it matches.
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
+      # The check runner runs each project with its diagnostic allowance and
+      # writes one result record for each, for the merge gate. The output of
+      # each project is in .ci-results/checks (the next step prints it).
+      - name: Full projects with shrinking diagnostic allowances
+        if: ${{ !cancelled() }}
+        run: |
+          set -o pipefail
+          mkdir -p .ci-results/typecheck
+          pnpm --reporter=silent checks:list |
+            jq -r '.checks[] | select(.family == "typecheck") | .id' > "$RUNNER_TEMP/typecheck.txt"
+          node scripts/checks/run.mjs "$RUNNER_TEMP/typecheck.txt" |
+            tee .ci-results/typecheck/records.ndjson
+      # The plan job gives the check ids of this job in plan.json, by the
+      # artifact id of its upload (scripts/checks/README.md, Merge gate).
+      - name: Typecheck output
+        if: always()
+        run: cat .ci-results/checks/*.log || true
+      - name: Preserve the typecheck results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-results-typecheck
+          path: .ci-results/
+          include-hidden-files: true
+          if-no-files-found: ignore
+
+  # outside-manifest: it builds the chat sandbox image, a prerequisite of the backend lanes, from the layer cache of main
+  test-shards:
+    # In a full run, the runner's own limit (scripts/ci/test-suite.mjs) is 20
+    # min for backend and contracts. The job limit adds 10 min for setup, so
+    # the named runner timeout fires before the job is cancelled. The slowest
+    # shard of a full run on a GitHub-hosted runner took 14 min, and a gated
+    # shard plans about 10 min of tests (shard.mjs, ADR-065).
+    timeout-minutes: 30
+    # One shard runs its files in series in its own database, so a worker in
+    # one shard cannot claim a run that a file in another shard opened.
+    name: ${{ matrix.lane }} tests (shard ${{ matrix.shard }}/${{ matrix.count }})
+    # The nightly run (schedule) also runs the tests, to record the trace of main.
+    runs-on: preloop-ubuntu-24.04-4vcpu-16gb
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - lane: backend
+            shard: 1
+            count: 5
+          - lane: backend
+            shard: 2
+            count: 5
+          - lane: backend
+            shard: 3
+            count: 5
+          - lane: backend
+            shard: 4
+            count: 5
+          - lane: backend
+            shard: 5
+            count: 5
+          - lane: contracts
+            shard: 1
+            count: 5
+          - lane: contracts
+            shard: 2
+            count: 5
+          - lane: contracts
+            shard: 3
+            count: 5
+          - lane: contracts
+            shard: 4
+            count: 5
+          - lane: contracts
+            shard: 5
+            count: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      # The image pulls and the chat sandbox build run in the background, at
+      # the same time as the setup steps below: a GitHub-hosted runner has no
+      # image cache (ADR-065). The step "Required test container images and
+      # chat sandbox image" waits for them. Each background task writes its
+      # output to <name>.log and its exit code to <name>.status.
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Start the image pulls and the chat sandbox build
+        env:
+          LANE: ${{ matrix.lane }}
+        run: |
+          dir="$RUNNER_TEMP/background"
+          mkdir -p "$dir"
+          # The task holds no stream of the step, so the step ends at once.
+          # The status file appears only with its code in it (mv).
+          start_background() { # <name> <command>...
+            echo "$1" >> "$dir/names"
+            (
+              if "${@:2}" > "$dir/$1.log" 2>&1; then
+                echo 0 > "$dir/$1.code"
+              else
+                echo "$?" > "$dir/$1.code"
+              fi
+              mv "$dir/$1.code" "$dir/$1.status"
+            ) < /dev/null > /dev/null 2>&1 &
+          }
+          # Test files start these images in parallel. A Docker Hub token
+          # request can time out, so pull each image once, with retries,
+          # before the tests start.
+          pull() { # <image>
+            n=0
+            until docker pull --quiet "$1"; do
+              n=$((n + 1))
+              if [ "$n" -ge 4 ]; then
+                echo "::error::Outside service unavailable: Docker Hub did not serve $1 after 4 attempts"
+                return 1
+              fi
+              sleep $((n * 10))
+            done
+          }
+          # This job reads the layer cache without a login. The layer-cache
+          # job writes it (see the comment there).
+          start_background chat-sandbox docker buildx build --load \
+            --tag ctxpipe-chat-sandbox:opencode-1.19.6-r1 \
+            --cache-from type=registry,ref=ghcr.io/ctxpipe-ai/ci-cache:chat-sandbox-arm64 \
+            scripts/chat-sandbox
+          if [ "$LANE" != backend ]; then
+            i=0
+            for image in $(jq -r '.contracts[] | "\(.image):\(.tag)@\(.digest)"' scripts/ci/service-pins.json); do
+              i=$((i + 1))
+              start_background "pull-$i" pull "$image"
+            done
+          fi
+      # The record and the git lanes use one git version (ADR-065).
+      - uses: ./.preloop/actions/git
+      - run: corepack enable
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
+      # OpenCode and ast-grep are root devDependencies (pnpm install), at the
+      # pins of the lockfile.
+      - name: Required chat engine binary
+        run: echo "$GITHUB_WORKSPACE/node_modules/.bin" >> "$GITHUB_PATH"
+      - name: Restore native revision index tools
+        id: zoekt
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .tools/bin
+          key: zoekt-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.go-version', 'scripts/zoekt/go.mod', 'scripts/zoekt/go.sum', 'scripts/zoekt/build.sh') }}
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: steps.zoekt.outputs.cache-hit != 'true'
+        with:
+          go-version-file: .go-version
+          cache: false
+      # The pinned zoekt of scripts/zoekt (go.mod and go.sum). ast-grep is a
+      # root devDependency.
+      - name: Required native revision index tools
+        run: |
+          if [ ! -x .tools/bin/zoekt-webserver ] || [ ! -x .tools/bin/zoekt-index ]; then
+            scripts/zoekt/build.sh
+          fi
+          echo "$GITHUB_WORKSPACE/.tools/bin" >> "$GITHUB_PATH"
+      # The backend Vitest config runs the file converter (its global setup).
+      - uses: ./.preloop/actions/converter
+      - name: Migrate backend schema
+        env:
+          DATABASE_URL: postgresql://ctxpipe:ctxpipe@localhost:5432/ctxpipe
+          DATABASE_APP_PASSWORD: ctxpipe
+        working-directory: apps/backend
+        run: |
+          pnpm exec tsx src/db/migrate.ts
+      - name: Required test container images and chat sandbox image
+        timeout-minutes: 10
+        run: |
+          dir="$RUNNER_TEMP/background"
+          failed=0
+          while read -r name; do
+            until [ -f "$dir/$name.status" ]; do sleep 1; done
+            echo "::group::$name (exit $(cat "$dir/$name.status"))"
+            cat "$dir/$name.log"
+            echo "::endgroup::"
+            [ "$(cat "$dir/$name.status")" = 0 ] || failed=1
+          done < "$dir/names"
+          exit "$failed"
+      - name: Required ${{ matrix.lane }} tests
+        if: matrix.lane != 'selected'
+        env:
+          AUTH_SECRET: ci-auth-secret-must-be-at-least-32-chars
+          DATABASE_URL: postgresql://ctxpipe_app:ctxpipe@localhost:5432/ctxpipe
+          EVENT: ${{ github.event_name }}
+        # The trace (scripts/checks/README.md) is data only; PR runs skip it.
+        run: |
+          node scripts/ci/test-suite.mjs ${{ matrix.lane }} --shard=${{ matrix.shard }}/${{ matrix.count }} \
+            $([ "$EVENT" = schedule ] || [ "$EVENT" = workflow_dispatch ] && echo --trace)
+      # The plan job gives the check ids of this job in plan.json, by the
+      # artifact id of its upload (scripts/checks/README.md, Merge gate).
+      - name: Preserve shard results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-results-${{ matrix.lane }}-${{ matrix.shard }}
+          path: .ci-results/
+          include-hidden-files: true
+          if-no-files-found: error
+
+  packages:
+    timeout-minutes: 20
+    name: Runnable packages and examples
+    # The nightly run (schedule) builds every package: it is the safety net
+    # of the gate.
+    runs-on: preloop-ubuntu-24.04-4vcpu-16gb
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: corepack enable
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
+      - run: pnpm install --frozen-lockfile
+      # Each package build is one check of the manifest. The record goes to
+      # the merge gate.
+      - name: Build the packages through the check runner
+        if: ${{ !cancelled() }}
+        run: |
+          set -o pipefail
+          mkdir -p .ci-results/build-packages
+          pnpm --reporter=silent checks:list |
+            jq -r '.checks[] | select(.family == "build" and (.lane | startswith("package-"))) | .id' |
+            pnpm --reporter=silent checks:run | tee .ci-results/build-packages/records.ndjson
+      - name: Show the build log
+        if: failure()
+        run: cat .ci-results/checks/*.log
+      - run: pnpm --filter @ctxpipe/aws-cdk-self-host typecheck
+        if: ${{ !cancelled() }}
+      # The plan job gives the check ids of this job in plan.json, by the
+      # artifact id of its upload (scripts/checks/README.md, Merge gate).
+      - name: Preserve the build results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-results-build-packages
+          path: .ci-results/
+          include-hidden-files: true
+          if-no-files-found: ignore
+
+  cargo:
+    timeout-minutes: 30
+    name: Rust packages
+    # The nightly run (schedule) runs every cargo check: it is the safety net
+    # of the gate.
+    runs-on: preloop-ubuntu-24.04-4vcpu-16gb
+    # Build scripts and procedural macros of the crates run in this job, so it
+    # has no secret and only reads the repository (ADR-077, decision 2).
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: corepack enable
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      # The `cargo` prerequisite installs nothing: rustup installs the pin of
+      # the rust-toolchain.toml of each package, with its components.
+      - name: Rust of each Cargo package
+        run: |
+          for file in packages/*/rust-toolchain.toml; do
+            (cd "$(dirname "$file")" && rustup toolchain install)
+          done
+      # The snapshot tests of scip-tsrs run `scip lint`, and they check its
+      # version. The script checks the SHA-256 of the pinned release.
+      - name: Pinned scip command-line tool
+        run: |
+          packages/scip-tsrs/scripts/install-scip.sh "$RUNNER_TEMP/bin"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      # The crates and the build output, keyed by the lockfiles and the Rust
+      # pins. A miss only makes the build slower.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            packages/*/target
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('packages/*/Cargo.lock', 'packages/*/rust-toolchain.toml') }}
+      - name: Cargo checks through the check runner
+        if: ${{ !cancelled() }}
+        run: |
+          set -o pipefail
+          mkdir -p .ci-results/cargo
+          pnpm --reporter=silent checks:list |
+            jq -r '.checks[] | select(.family == "cargo") | .id' |
+            pnpm --reporter=silent checks:run | tee .ci-results/cargo/records.ndjson
+      - name: Show the cargo log
+        if: failure()
+        run: cat .ci-results/checks/cargo-*.log
+      # The plan job gives the check ids of this job in plan.json, by the
+      # artifact id of its upload (scripts/checks/README.md, Merge gate).
+      - name: Preserve the cargo results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-results-cargo
+          path: .ci-results/
+          include-hidden-files: true
+          if-no-files-found: ignore
+
+  # outside-manifest: it builds the static Storybook, the prerequisite storybook-build of the play and screenshot checks
+  # outside-gate: also when the plan job gives the output `build` of the select job for the Storybook preview (scripts/checks/README.md, Storybook preview): it builds for no check, so the plan code does not select it
